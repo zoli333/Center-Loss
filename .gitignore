@@ -1,4 +1,7 @@
 data/
-.idea
-__pycache__
+__pycache__/
+*.pyc
 *.zip
+__pychache__/
+.idea/
+.pytest_cache

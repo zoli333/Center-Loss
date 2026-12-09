@@ -1,166 +1,196 @@
-# Load in relevant libraries, and alias where appropriate
+import argparse
+import os
+import random
+
+import numpy as np
 import torch
 import torch.nn as nn
-import torchvision
-import torchvision.transforms as transforms
-from model import ConvNet
-import matplotlib.pyplot as plt
 import torch.optim as optim
 import torch.optim.lr_scheduler as lr_scheduler
-from torch.linalg import norm
-import os
+import torchvision
+import torchvision.transforms as transforms
 
-# https://blog.paperspace.com/writing-lenet5-from-scratch-in-python/
+import plotting
+from center_loss import CenterLoss
+from model import ConvNet
 
-# Device will determine whether to run the training on GPU or CPU.
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-
-class CenterLoss(nn.Module):
-    def __init__(self, num_classes=10, feat=2):
-        super(CenterLoss, self).__init__()
-        # input [batch_size, feat]
-        # labels [batch_size]
-        # centers [num_classes, feat]
-        self.feat = feat
-        self.centers = nn.Parameter(torch.randn(size=(num_classes, feat), device=device))
-
-    def forward(self, x, labels):
-        print(labels.shape)
-        batch_size = x.size(0)
-        # extend dimension at dim = 1 and expand/repeat in this dimension
-        labels = labels.unsqueeze(-1).expand(batch_size, self.feat)
-        coords = torch.gather(self.centers, dim=0, index=labels)
-        loss = (x - coords).pow(2).sum() / batch_size / 2.0
-        return loss
+# MNIST statistics computed on the TRAIN set. They are used for the test set
+# as well, so that both sets get exactly the same preprocessing.
+MNIST_MEAN = (0.1307,)
+MNIST_STD = (0.3081,)
 
 
-# Define relevant variables for the ML task
-batch_size = 100
-num_classes = 10
-learning_rate = 0.001
-num_epochs = 150
-lam = 1.0
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
-#Loading the dataset and preprocessing
-train_dataset = torchvision.datasets.MNIST(root = './data',
-                                           train = True,
-                                           transform = transforms.Compose([
-                                                  transforms.Resize((32,32)),
-                                                  transforms.ToTensor(),
-                                                  transforms.Normalize(mean = (0.1307,), std = (0.3081,))]),
-                                           download = True)
+def get_loaders(batch_size, data_root="./data"):
+    transform = transforms.Compose([
+        transforms.Resize((32, 32)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=MNIST_MEAN, std=MNIST_STD),
+    ])
+    train_dataset = torchvision.datasets.MNIST(root=data_root, train=True,
+                                               transform=transform, download=True)
+    test_dataset = torchvision.datasets.MNIST(root=data_root, train=False,
+                                              transform=transform, download=True)
+    train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=batch_size,
+                                               shuffle=True)
+    test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=batch_size,
+                                              shuffle=False)
+    return train_loader, test_loader
 
 
-test_dataset = torchvision.datasets.MNIST(root = './data',
-                                          train = False,
-                                          transform = transforms.Compose([
-                                                  transforms.Resize((32,32)),
-                                                  transforms.ToTensor(),
-                                                  transforms.Normalize(mean = (0.1325,), std = (0.3105,))]),
-                                          download=True)
-
-
-train_loader = torch.utils.data.DataLoader(dataset = train_dataset,
-                                           batch_size = batch_size,
-                                           shuffle = True)
-
-
-test_loader = torch.utils.data.DataLoader(dataset = test_dataset,
-                                           batch_size = batch_size,
-                                           shuffle = False)
-
-
-model = ConvNet(num_classes).to(device)
-
-#Setting the loss function
-nllloss = nn.NLLLoss()
-centerloss = CenterLoss()
-
-# Train with Adam optimizer
-# optimizer4nn = optim.Adam(model.parameters(), lr=0.001)
-# optimizer4center = optim.Adam(centerloss.parameters(), lr=0.001)
-
-optimizer4nn = optim.SGD(model.parameters(), lr=0.001, momentum=0.9, weight_decay=0.0005)
-scheduler = lr_scheduler.StepLR(optimizer4nn, 100, gamma=0.1)
-
-optimizer4center = optim.SGD(centerloss.parameters(), lr=0.5)
-
-total_step = len(train_loader)
-
-
-def visualize_neurons(all_features, step, viz_folder, centers=None):
-    #print(centers)
-    os.makedirs(viz_folder, exist_ok=True)
+def evaluate(model, loader, device):
+    """Eval-mode pass over a loader: accuracy (%), features and labels (numpy)."""
+    model.eval()
+    feats, labs = [], []
+    correct = 0
+    total = 0
     with torch.no_grad():
-        x = torch.cat(all_features, 0)
-        x = x.cpu().numpy()
-        x_ = x[:, 0]
-        y_ = x[:, 1]
-        fig = plt.figure(figsize=(8, 8), facecolor='w', edgecolor='k')
-        plt.scatter(x_, y_)
-        if centers is not None:
-            centers = centers.cpu()
-            c_x = centers[:, 0]
-            c_y = centers[:, 1]
-            plt.scatter(c_x, c_y, color='red')
-        plt.axis('off')
-        plt.savefig(viz_folder + "/result_" + str(step) + ".png")
-        plt.close(fig)
-
-
-def test(model, step, centers=None):
-    # Test the model
-    # In test phase, we don't need to compute gradients (for memory efficiency)
-    with torch.no_grad():
-        correct = 0
-        total = 0
-        all_features = []
-        for images, labels in test_loader:
+        for images, labels in loader:
             images = images.to(device)
             labels = labels.to(device)
             outputs, features = model(images)
-            all_features.append(features)
-            _, predicted = torch.max(outputs.data, 1)
+            feats.append(features.cpu())
+            labs.append(labels.cpu())
+            correct += (outputs.argmax(dim=1) == labels).sum().item()
             total += labels.size(0)
-            correct += (predicted == labels).sum().item()
-
-        print('Accuracy of the network on the 10000 test images: {} %'.format(100 * correct / total))
-        visualize_neurons(all_features, step, "viz_test", centers)
+    model.train()
+    return 100.0 * correct / total, torch.cat(feats).numpy(), torch.cat(labs).numpy()
 
 
-if __name__ == "__main__":
-    step = 0
-    for epoch in range(num_epochs):
-        all_features = []
+def visualize(args, split, epoch, features, labels, centers, acc):
+    """Save the class-coloured feature plot and the raw data (npz) of one split."""
+    if features.shape[1] != 2:
+        return  # only 2D features can be plotted
+    lim = args.axis_limit if args.axis_limit > 0 else None
+    title = "%s set, lambda=%g, epoch %d (acc %.2f%%)" % (split, args.lam, epoch, acc)
+    plotting.save_plot(os.path.join(args.out_dir, "viz_" + split, "result_%d.png" % epoch),
+                       features, labels, centers, lim, title)
+    plotting.save_npz(os.path.join(args.out_dir, "features", "%s_ep%d.npz" % (split, epoch)),
+                      features, labels, centers, args.lam, epoch, acc)
+
+
+def main(args):
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    train_loader, test_loader = get_loaders(args.batch_size, args.data_root)
+    total_step = len(train_loader)
+
+    model = ConvNet(args.num_classes, args.feat_dim).to(device)
+    centerloss = CenterLoss(args.num_classes, args.feat_dim, args.reduction).to(device)
+    # The same reduction is used for both loss terms, so lambda keeps the
+    # meaning it has in the paper (where both terms are sums over the batch).
+    nllloss = nn.NLLLoss(reduction=args.reduction)
+
+    optimizer4nn = optim.SGD(model.parameters(), lr=args.lr, momentum=0.9,
+                             weight_decay=5e-4)
+    scheduler = lr_scheduler.StepLR(optimizer4nn, step_size=args.lr_step, gamma=0.1)
+    if args.center_update == "sgd":
+        optimizer4center = optim.SGD(centerloss.parameters(), lr=args.lr_center)
+    else:  # "paper": centers are updated by CenterLoss.paper_update (Eq. 4)
+        centerloss.centers.requires_grad_(False)
+        optimizer4center = None
+
+    result = {}
+    model.train()
+    for epoch in range(args.epochs):
         for i, (images, labels) in enumerate(train_loader):
             images = images.to(device)
             labels = labels.to(device)
 
             # Forward pass
             outputs, fc1 = model(images)
-            all_features.append(fc1)
             cross_entropy_loss = nllloss(outputs, labels)
             center_loss = centerloss(fc1, labels)
-            loss = cross_entropy_loss + lam * center_loss
+            loss = cross_entropy_loss + args.lam * center_loss
 
             # Backward and optimize
             optimizer4nn.zero_grad()
-            optimizer4center.zero_grad()
-
+            if optimizer4center is not None:
+                optimizer4center.zero_grad()
             loss.backward()
 
+            if optimizer4center is not None and args.lam > 0:
+                # The center gradients are scaled by lam through the total loss.
+                # Divide it out so the centers' update speed (lr_center) does
+                # not depend on the chosen lambda.
+                for param in centerloss.parameters():
+                    param.grad.mul_(1.0 / args.lam)
+
             optimizer4nn.step()
-            optimizer4center.step()
+            if optimizer4center is not None:
+                optimizer4center.step()
+            else:
+                centerloss.paper_update(fc1.detach(), labels, args.lr_center)
 
             if (i + 1) % total_step == 0:
-                print('Epoch [{}/{}], Step [{}/{}], Loss: {:.4f}'
-                      .format(epoch + 1, num_epochs, i + 1, total_step, loss.item()))
-        if (epoch + 1) % 10 == 0:
-            step = epoch + 1
-            current_centers = centerloss.centers
-            test(model, step, current_centers)
-            visualize_neurons(all_features, step, "viz_train", current_centers)
+                print("Epoch [{}/{}], Step [{}/{}], Loss: {:.4f}"
+                      .format(epoch + 1, args.epochs, i + 1, total_step, loss.item()))
+
+        step = epoch + 1
+        if step % args.viz_every == 0 or step == args.epochs:
+            # Both splits are evaluated with the model as it is at the END of
+            # this epoch, so the train and test plots are directly comparable.
+            test_acc, test_f, test_l = evaluate(model, test_loader, device)
+            train_acc, train_f, train_l = evaluate(model, train_loader, device)
+            print("Accuracy of the network on the %d test images: %s %%"
+                  % (len(test_l), test_acc))
+            print("Train accuracy (eval mode, %d images): %s %%" % (len(train_l), train_acc))
+            centers = centerloss.centers.detach().cpu().numpy()
+            visualize(args, "test", step, test_f, test_l, centers, test_acc)
+            visualize(args, "train", step, train_f, train_l, centers, train_acc)
+            result = {"epoch": step, "lam": args.lam, "test_acc": test_acc,
+                      "train_acc": train_acc, "centers": centers,
+                      "test": (test_f, test_l), "train": (train_f, train_l)}
 
         scheduler.step()
+    return result
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="Center loss on MNIST (LeNet++)")
+    p.add_argument("--batch-size", type=int, default=100)
+    p.add_argument("--epochs", type=int, default=50,
+                   help="the test accuracy has plateaued by ~30-50 epochs")
+    p.add_argument("--lr", type=float, default=0.001, help="lr of the network")
+    p.add_argument("--lr-step", type=int, default=100,
+                   help="StepLR step (epochs); with the default there is no lr "
+                        "decay in a run of <= 100 epochs")
+    p.add_argument("--lr-center", type=float, default=0.5,
+                   help="lr of the centers (--center-update sgd) or alpha of "
+                        "Eq. 4 (--center-update paper)")
+    p.add_argument("--center-update", choices=["sgd", "paper"], default="sgd",
+                   help="'sgd': centers trained by an SGD optimizer; 'paper': the "
+                        "update rule of Eq. 4 of the paper (division by 1 + n_j)")
+    p.add_argument("--lam", type=float, default=1.0, help="center loss weight")
+    p.add_argument("--reduction", choices=["mean", "sum"], default="mean",
+                   help="reduction of BOTH the softmax and the center loss. "
+                        "'sum' (as in the paper) makes the gradients ~batch-size "
+                        "times larger, so --lr and --lr-center must be lowered "
+                        "accordingly. 'mean' with the same lambda is equivalent "
+                        "to the paper's ratio between the two terms.")
+    p.add_argument("--num-classes", type=int, default=10)
+    p.add_argument("--feat-dim", type=int, default=2)
+    p.add_argument("--viz-every", type=int, default=10,
+                   help="plot every N epochs (the last epoch is always plotted)")
+    p.add_argument("--axis-limit", type=float, default=0.0,
+                   help="fixed axis limit [-L, L] of the plots (0 = automatic); "
+                        "use the same value in several runs to compare them")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--data-root", default="./data")
+    p.add_argument("--out-dir", default="./result")
+    return p
+
+
+def parse_args():
+    return build_parser().parse_args()
+
+
+if __name__ == "__main__":
+    main(parse_args())
